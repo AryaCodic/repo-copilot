@@ -1,0 +1,21 @@
+name: RepoPulse AST Ingest
+
+on:
+  workflow_dispatch:
+
+jobs:
+  ingest:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - run: pip install -r requirements.txt
+      - env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: python app/ingest/github_ast_chunker.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: repopulse-chunks
+          path: data/chunks.jsonl
