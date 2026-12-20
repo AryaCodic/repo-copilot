@@ -1,35 +1,19 @@
 from __future__ import annotations
 
 import json
-import os
-from dataclasses import asdict, dataclass
-from typing import Iterable
+import math
+import re
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
 
-import requests
-from tree_sitter import Language, Parser
-import tree_sitter_javascript as tsjs
-import tree_sitter_python as tspy
-import tree_sitter_typescript as tsts
-
-SUPPORTED_EXTS = {
-    ".py": "python",
-    ".js": "javascript",
-    ".jsx": "javascript",
-    ".ts": "typescript",
-    ".tsx": "tsx",
-    ".md": "markdown",
-}
-
-SYMBOL_NODE_TYPES = {
-    "python": {"function_definition", "class_definition"},
-    "javascript": {"function_declaration", "class_declaration", "method_definition"},
-    "typescript": {"function_declaration", "class_declaration", "method_definition", "interface_declaration"},
-    "tsx": {"function_declaration", "class_declaration", "method_definition", "interface_declaration"},
-}
+import numpy as np
+from rank_bm25 import BM25Okapi
 
 
 @dataclass
-class CodeChunk:
+class RetrievedChunk:
+    score: float
     repo: str
     commit_sha: str
     path: str
@@ -39,163 +23,119 @@ class CodeChunk:
     end_line: int
     content: str
 
-
-def build_parsers() -> dict[str, Parser]:
-    langs = {
-        "python": Language(tspy.language()),
-        "javascript": Language(tsjs.language()),
-        "typescript": Language(tsts.language_typescript()),
-        "tsx": Language(tsts.language_tsx()),
-    }
-    parsers: dict[str, Parser] = {}
-    for name, lang in langs.items():
-        parsers[name] = Parser(lang)
-    return parsers
+    @property
+    def citation(self) -> str:
+        return f"{self.repo}@{self.commit_sha[:7]}:{self.path}#L{self.start_line}-L{self.end_line}"
 
 
-def get_latest_sha(owner: str, repo: str, branch: str = "main", token: str | None = None) -> str:
-    headers = {"Authorization": f"Bearer {token}"} if token else {}
-    url = f"https://api.github.com/repos/{owner}/{repo}/branches/{branch}"
-    resp = requests.get(url, headers=headers, timeout=30)
-    resp.raise_for_status()
-    return resp.json()["commit"]["sha"]
+def _tokenize(text: str) -> list[str]:
+    return re.findall(r"[A-Za-z_][A-Za-z0-9_]*|\d+", text.lower())
 
 
-def iter_repo_files(
-    owner: str,
-    repo: str,
-    sha: str,
-    token: str | None = None,
-    max_files: int = 150,
-) -> Iterable[tuple[str, str]]:
-    headers = {"Authorization": f"Bearer {token}"} if token else {}
-    tree_url = f"https://api.github.com/repos/{owner}/{repo}/git/trees/{sha}?recursive=1"
-    resp = requests.get(tree_url, headers=headers, timeout=30)
-    resp.raise_for_status()
-    tree = resp.json().get("tree", [])
-
-    count = 0
-    for item in tree:
-        if item.get("type") != "blob":
-            continue
-        path = item["path"]
-        ext = os.path.splitext(path)[1].lower()
-        if ext not in SUPPORTED_EXTS:
-            continue
-        if any(skip in path for skip in ("node_modules/", "dist/", "build/", ".min.", "__pycache__/")):
-            continue
-
-        raw_url = f"https://raw.githubusercontent.com/{owner}/{repo}/{sha}/{path}"
-        file_resp = requests.get(raw_url, headers=headers, timeout=30)
-        if file_resp.status_code != 200:
-            continue
-        yield path, file_resp.text
-        count += 1
-        if count >= max_files:
-            break
+def _hash_embedding(text: str, dim: int = 384) -> np.ndarray:
+    """Lightweight deterministic embedding (no external model download needed in CI)."""
+    vec = np.zeros(dim, dtype=np.float32)
+    tokens = _tokenize(text)
+    if not tokens:
+        return vec
+    for tok in tokens:
+        idx = hash(tok) % dim
+        sign = -1.0 if (hash(tok + "_s") & 1) else 1.0
+        vec[idx] += sign
+    norm = float(np.linalg.norm(vec))
+    if norm > 0:
+        vec /= norm
+    return vec
 
 
-def extract_symbol_name(node, source_bytes: bytes) -> str:
-    for child in node.children:
-        if child.type in {"identifier", "property_identifier", "type_identifier"}:
-            return source_bytes[child.start_byte : child.end_byte].decode("utf-8", errors="replace")
-    return node.type
+class HybridRRFIndex:
+    def __init__(self, chunks: list[dict[str, Any]], dim: int = 384) -> None:
+        self.chunks = chunks
+        self.dim = dim
 
-
-def chunk_file_ast(
-    repo_slug: str,
-    commit_sha: str,
-    path: str,
-    content: str,
-    parsers: dict[str, Parser],
-) -> list[CodeChunk]:
-    ext = os.path.splitext(path)[1].lower()
-    lang = SUPPORTED_EXTS[ext]
-    lines = content.splitlines()
-
-    if lang not in parsers:
-        chunks: list[CodeChunk] = []
-        step = 60
-        for i in range(0, len(lines), step):
-            block = "\n".join(lines[i : i + step]).strip()
-            if block:
-                chunks.append(
-                    CodeChunk(
-                        repo=repo_slug,
-                        commit_sha=commit_sha,
-                        path=path,
-                        language=lang,
-                        symbol_name=f"section_{i // step + 1}",
-                        start_line=i + 1,
-                        end_line=min(i + step, len(lines)),
-                        content=block,
-                    )
-                )
-        return chunks
-
-    source_bytes = content.encode("utf-8", errors="replace")
-    tree = parsers[lang].parse(source_bytes)
-    target_types = SYMBOL_NODE_TYPES[lang]
-    chunks: list[CodeChunk] = []
-
-    def walk(node):
-        if node.type in target_types:
-            start_line = node.start_point[0] + 1
-            end_line = node.end_point[0] + 1
-            snippet = "\n".join(lines[start_line - 1 : end_line]).strip()
-            if snippet:
-                chunks.append(
-                    CodeChunk(
-                        repo=repo_slug,
-                        commit_sha=commit_sha,
-                        path=path,
-                        language=lang,
-                        symbol_name=extract_symbol_name(node, source_bytes),
-                        start_line=start_line,
-                        end_line=end_line,
-                        content=snippet,
-                    )
-                )
-            return
-        for child in node.children:
-            walk(child)
-
-    walk(tree.root_node)
-
-    if not chunks and content.strip():
-        chunks.append(
-            CodeChunk(
-                repo=repo_slug,
-                commit_sha=commit_sha,
-                path=path,
-                language=lang,
-                symbol_name="<module>",
-                start_line=1,
-                end_line=len(lines),
-                content=content.strip(),
+        corpus_tokens = [
+            _tokenize(
+                f"{c.get('path', '')} {c.get('symbol_name', '')} {c.get('language', '')} {c.get('content', '')}"
             )
-        )
-    return chunks
+            for c in chunks
+        ]
+        self.bm25 = BM25Okapi(corpus_tokens) if corpus_tokens else None
 
+        if chunks:
+            mats = [
+                _hash_embedding(
+                    f"{c.get('path', '')} {c.get('symbol_name', '')} {c.get('content', '')[:1200]}",
+                    dim=dim,
+                )
+                for c in chunks
+            ]
+            self.dense_matrix = np.vstack(mats)
+        else:
+            self.dense_matrix = np.zeros((0, dim), dtype=np.float32)
 
-def ingest_repo(owner: str, repo: str, branch: str = "main", out_path: str = "data/chunks.jsonl") -> int:
-    token = os.getenv("GITHUB_TOKEN")
-    sha = get_latest_sha(owner, repo, branch=branch, token=token)
-    parsers = build_parsers()
-    slug = f"{owner}/{repo}"
+    @classmethod
+    def from_jsonl(cls, jsonl_path: str | Path, dim: int = 384) -> "HybridRRFIndex":
+        path = Path(jsonl_path)
+        chunks: list[dict[str, Any]] = []
+        with path.open("r", encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if line:
+                    chunks.append(json.loads(line))
+        return cls(chunks=chunks, dim=dim)
 
-    os.makedirs(os.path.dirname(out_path), exist_ok=True)
-    total_chunks = 0
+    def search(self, query: str, top_k: int = 5, rrf_k: int = 60) -> list[RetrievedChunk]:
+        n = len(self.chunks)
+        if n == 0:
+            return []
 
-    with open(out_path, "w", encoding="utf-8") as f:
-        for path, content in iter_repo_files(owner, repo, sha, token=token):
-            for chunk in chunk_file_ast(slug, sha, path, content, parsers):
-                f.write(json.dumps(asdict(chunk), ensure_ascii=False) + "\n")
-                total_chunks += 1
+        # 1. BM25 ranking
+        bm25_ranks: dict[int, int] = {}
+        if self.bm25 is not None:
+            scores = self.bm25.get_scores(_tokenize(query))
+            order = np.argsort(-scores)
+            for rank, idx in enumerate(order, start=1):
+                bm25_ranks[int(idx)] = rank
 
-    return total_chunks
+        # 2. Dense ranking
+        q_vec = _hash_embedding(query, dim=self.dim)
+        sims = self.dense_matrix @ q_vec
+        dense_order = np.argsort(-sims)
+        dense_ranks = {int(idx): rank for rank, idx in enumerate(dense_order, start=1)}
+
+        # 3. Reciprocal Rank Fusion (RRF)
+        rrf_scores: dict[int, float] = {}
+        for idx in range(n):
+            r_bm25 = bm25_ranks.get(idx, n + 1)
+            r_dense = dense_ranks.get(idx, n + 1)
+            score = (1.0 / (rrf_k + r_bm25)) + (1.0 / (rrf_k + r_dense))
+            if not math.isfinite(score):
+                score = 0.0
+            rrf_scores[idx] = score
+
+        ranked = sorted(rrf_scores.items(), key=lambda kv: kv[1], reverse=True)[:top_k]
+
+        results: list[RetrievedChunk] = []
+        for idx, score in ranked:
+            c = self.chunks[idx]
+            results.append(
+                RetrievedChunk(
+                    score=round(score, 6),
+                    repo=c.get("repo", ""),
+                    commit_sha=c.get("commit_sha", ""),
+                    path=c.get("path", ""),
+                    language=c.get("language", ""),
+                    symbol_name=c.get("symbol_name", ""),
+                    start_line=int(c.get("start_line", 1)),
+                    end_line=int(c.get("end_line", 1)),
+                    content=c.get("content", ""),
+                )
+            )
+        return results
 
 
 if __name__ == "__main__":
-    count = ingest_repo("pallets", "itsdangerous", branch="main")
-    print(f"Indexed {count} AST chunks into data/chunks.jsonl")
+    idx = HybridRRFIndex.from_jsonl("data/chunks.jsonl")
+    hits = idx.search("verify signature timestamp", top_k=3)
+    for h in hits:
+        print(f"{h.score:.4f} | {h.citation} | {h.symbol_name}")
